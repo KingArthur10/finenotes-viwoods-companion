@@ -63,6 +63,16 @@ final class PreviewInk implements ENoteWritingInputListener {
     private int count = 0;
     /** All the preview on the panel since the last clear of everything. */
     private final Rect shown = new Rect();
+    /** Drawn into the bitmap but not yet put on the panel. */
+    private final Rect pending = new Rect();
+    private long lastRenderNs = 0;
+    /**
+     * The least time between two renders of the stroke under way, ns. The
+     * pen gives about a sample a millisecond and each render costs about
+     * as much whatever its size, so rendering every sample falls behind a
+     * quick, large stroke; several samples go out as one.
+     */
+    static final long RENDER_EVERY_NS = 5_000_000;
 
     // For /v1/status.
     volatile String error = null;
@@ -277,6 +287,7 @@ final class PreviewInk implements ENoteWritingInputListener {
                 return;
             }
             addPoint(x, y);
+            flush(false);
         }
     }
 
@@ -315,6 +326,7 @@ final class PreviewInk implements ENoteWritingInputListener {
 
     private void endStroke() {
         if (inStroke) {
+            flush(true);
             strokesDrawn++;
             try {
                 enote.onWritingEnd();
@@ -345,7 +357,18 @@ final class PreviewInk implements ENoteWritingInputListener {
         Rect dirty = new Rect(Math.min(ax, bx) - pad, Math.min(ay, by) - pad, Math.max(ax, bx) + pad, Math.max(ay, by) + pad);
         if (!dirty.intersect(0, 0, bitmap.getWidth(), bitmap.getHeight())) return;
         shown.union(dirty);
-        render(dirty);
+        pending.union(dirty);
+        if (count == 1) flush(true); // the stroke's first dot: at once
+    }
+
+    /** Put what is drawn but not shown on the panel: now, or once it has been long enough since the last time. */
+    private void flush(boolean now) {
+        if (pending.isEmpty()) return;
+        long t = System.nanoTime();
+        if (!now && t - lastRenderNs < RENDER_EVERY_NS) return;
+        render(pending);
+        pending.setEmpty();
+        lastRenderNs = t;
     }
 
     /** Redraw the stroke under way from point `from`, within the regions (after a clear). */
