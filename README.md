@@ -1,6 +1,6 @@
 # FineNotes Viwoods Companion
 
-A small Android app that gives [FineNotes](https://github.com/) in Obsidian
+A small Android app that gives [FineNotes](https://github.com/Joost-8/FineNotes) in Obsidian
 native-speed ink on a Viwoods e-ink tablet.
 
 Obsidian draws ink through a web view, and on an e-ink panel that path lags
