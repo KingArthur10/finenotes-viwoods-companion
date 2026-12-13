@@ -29,6 +29,18 @@ Tested on a Viwoods AiPaper Mini (firmware of November 2026).
 
 It is not on the Play Store: see *Why SDK 30* below.
 
+### Check a download
+
+Releases are signed with one key. Its certificate's SHA-256 is:
+
+```
+82:9F:95:90:79:93:28:16:94:9E:D2:28:42:21:EF:91:48:57:7A:DE:E7:09:1B:8B:49:C2:2D:B9:A9:F4:1C:22
+```
+
+With the Android SDK, `apksigner verify --print-certs finenotes-viwoods-companion-<version>.apk`
+prints it as "Signer #1 certificate SHA-256 digest". Each release also lists
+the APK file's own SHA-256.
+
 ## How it stays out of the way
 
 The app draws only when all of these hold:
@@ -83,6 +95,12 @@ No Gradle: `./build.sh` uses the Android SDK's command-line tools.
 ./build.sh
 adb install -r build/finenotes-viwoods-companion.apk
 ```
+
+`./build.sh` signs with a debug key made on first build. `./build.sh release`
+signs with the release key instead (see the top of `build.sh`), which is kept
+outside the repository. Android installs an update only over an app signed
+with the same key, so a debug build cannot replace a release one, or the other
+way round, without uninstalling first.
 
 `stubs/` holds compile-time stand-ins for Viwoods' framework classes, with
 the signatures read from the tablet's `framework.jar`; they are never
