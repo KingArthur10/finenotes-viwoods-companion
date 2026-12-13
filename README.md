@@ -18,8 +18,9 @@ Tested on a Viwoods AiPaper Mini (firmware of November 2026).
 
 ## Install
 
-1. Install `finenotes-viwoods-companion.apk` on the tablet (allow installing
-   from this source when asked).
+1. Download `finenotes-viwoods-companion.apk` from this repository's
+   [releases](https://github.com/KingArthur10/finenotes-viwoods-companion/releases)
+   and install it on the tablet (allow installing from this source when asked).
 2. Open **FineNotes Viwoods Companion** once. It starts itself with the
    tablet from then on, and shows a quiet "Fast ink ready for FineNotes"
    notification while it runs.
@@ -90,3 +91,8 @@ script's header explains its toolchain workarounds.
 
 The engine is Viwoods' and undocumented: a firmware update may change it.
 If it does, FineNotes simply draws as it always did.
+
+## Licence
+
+GNU General Public License v3.0 or later, as FineNotes: see [LICENSE](LICENSE).
+Viwoods' engine is the tablet's own and is not part of this app.
