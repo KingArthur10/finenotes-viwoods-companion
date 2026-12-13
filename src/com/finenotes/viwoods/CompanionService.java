@@ -17,9 +17,8 @@ import android.util.Log;
  * front: a foreground service, so Android leaves it be.
  */
 public final class CompanionService extends Service {
-    static final String VERSION = "0.1.0";
+    static final String VERSION = "0.2.0";
     private static final String CHANNEL = "companion";
-    private static final long TICK_MS = 300;
 
     /** The running service, for the status screen; null when stopped. */
     static volatile CompanionService running;
@@ -51,8 +50,8 @@ public final class CompanionService extends Service {
                 .setOngoing(true)
                 .build();
         startForeground(1, n);
+        // The engine starts on FineNotes' first request (PreviewInk.setState).
         ink = new PreviewInk(this);
-        ink.start();
         server = new ControlServer(ink, VERSION);
         server.start();
         running = this;
@@ -67,7 +66,7 @@ public final class CompanionService extends Service {
 
     private void tick() {
         ink.tick();
-        handler.postDelayed(tick, TICK_MS);
+        handler.postDelayed(tick, ink.tickDelay());
     }
 
     @Override

@@ -47,6 +47,10 @@ final class PreviewInk implements ENoteWritingInputListener {
     private Rect[] regions = new Rect[0];
     private final Path clip = new Path();
     private long expiresAt = 0;
+    /** When FineNotes last said anything about where to draw. */
+    private long lastStateAt = 0;
+    /** How long the engine is kept after FineNotes last asked for it, ms. */
+    static final long RELEASE_AFTER_MS = 60_000;
     private boolean writing = false;
 
     // What the device is doing (written by tick(), read on the engine's thread).
@@ -82,8 +86,13 @@ final class PreviewInk implements ENoteWritingInputListener {
         eraser.setStyle(Paint.Style.FILL);
     }
 
-    /** Start the engine. False, with {@link #error} set, where it cannot. */
+    /**
+     * Start the engine, if it is not running. False, with {@link #error}
+     * set, where it cannot. Started on FineNotes' first request, not with
+     * the app: until then the engine reads no pen and holds no memory.
+     */
     synchronized boolean start() {
+        if (enote != null) return true;
         try {
             enote = ENoteSetting.getInstance(context.getApplicationContext());
             engineVersion = enote.getWritingVersion();
@@ -102,11 +111,13 @@ final class PreviewInk implements ENoteWritingInputListener {
             return true;
         } catch (Throwable t) {
             error = String.valueOf(t);
+            enote = null;
             Log.e(TAG, "engine start failed", t);
             return false;
         }
     }
 
+    /** Release the engine: its pen reading, its surface and the bitmap. */
     synchronized void stop() {
         if (enote == null) return;
         try {
@@ -118,10 +129,20 @@ final class PreviewInk implements ENoteWritingInputListener {
             Log.e(TAG, "engine stop", t);
         }
         enote = null;
+        canvas = null;
+        if (bitmap != null) bitmap.recycle();
+        bitmap = null;
+        Log.i(TAG, "engine released");
     }
 
+    /** Whether preview ink can be drawn: the engine runs, or has not failed to start. */
     boolean ready() {
-        return enote != null && error == null;
+        return error == null;
+    }
+
+    /** How long to wait before the next {@link #tick}, ms: often while drawing, seldom while idle. */
+    long tickDelay() {
+        return writing ? 300 : 2000;
     }
 
     /**
@@ -130,6 +151,8 @@ final class PreviewInk implements ENoteWritingInputListener {
      * No regions: off.
      */
     synchronized void setState(Rect[] regions, int color, float width, long ttlMs) {
+        lastStateAt = SystemClock.uptimeMillis();
+        if (regions.length > 0 && !start()) return;
         if (enote == null) return;
         this.regions = regions;
         clip.reset();
@@ -169,24 +192,37 @@ final class PreviewInk implements ENoteWritingInputListener {
 
     /** Every few hundred ms: what is in front, which way up, and whether FineNotes is still there. */
     void tick() {
-        ENoteSetting e = enote;
-        if (e != null) {
-            try {
-                String top = e.getTopActivityName();
-                obsidianInFront = top != null && top.contains(OBSIDIAN);
-            } catch (Throwable t) {
-                obsidianInFront = false;
+        boolean active;
+        synchronized (this) {
+            active = writing;
+            if (!active) {
+                if (enote != null && SystemClock.uptimeMillis() - lastStateAt > RELEASE_AFTER_MS) stop();
+                return;
             }
+        }
+        checkDevice();
+        synchronized (this) {
+            boolean expired = SystemClock.uptimeMillis() > expiresAt;
+            if (writing && (expired || !obsidianInFront || !upright)) off();
+        }
+    }
+
+    /**
+     * Look what is in front and which way up the tablet is: before a state
+     * is applied, and while drawing. Outside the lock, as it asks the system.
+     */
+    void checkDevice() {
+        try {
+            String top = ENoteSetting.getInstance(context.getApplicationContext()).getTopActivityName();
+            obsidianInFront = top != null && top.contains(OBSIDIAN);
+        } catch (Throwable t) {
+            obsidianInFront = false;
         }
         try {
             Display d = context.getSystemService(DisplayManager.class).getDisplay(Display.DEFAULT_DISPLAY);
             upright = d.getRotation() == Surface.ROTATION_0;
         } catch (Throwable t) {
             upright = false;
-        }
-        synchronized (this) {
-            boolean expired = SystemClock.uptimeMillis() > expiresAt;
-            if (writing && (expired || !obsidianInFront || !upright)) off();
         }
     }
 

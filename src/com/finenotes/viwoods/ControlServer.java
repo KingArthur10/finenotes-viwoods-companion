@@ -121,6 +121,7 @@ final class ControlServer {
                 return ink.statusJson();
             case "/v1/state": {
                 JSONObject o = new JSONObject(body.isEmpty() ? "{}" : body);
+                ink.checkDevice();
                 ink.setState(Json.rects(o.optJSONArray("regions")), Json.color(o.optString("color", "#000000")),
                         (float) o.optDouble("width", 3), o.optLong("ttl", 4000));
                 return "{\"ok\":true}";
