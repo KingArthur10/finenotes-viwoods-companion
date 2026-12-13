@@ -1,0 +1,354 @@
+package com.finenotes.viwoods;
+
+import android.content.Context;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.Paint;
+import android.graphics.Path;
+import android.graphics.PorterDuff;
+import android.graphics.PorterDuffXfermode;
+import android.graphics.Rect;
+import android.hardware.display.DisplayManager;
+import android.os.SystemClock;
+import android.os.enote.ENoteSetting;
+import android.os.enote.ENoteWritingInputListener;
+import android.util.Log;
+import android.view.Display;
+import android.view.Surface;
+
+/**
+ * Preview ink on Viwoods' fast-ink engine (android.os.enote, libpaintworker).
+ *
+ * The engine reads the pen straight from the digitizer and hands each
+ * sample to {@link #onInput}; this draws the stroke into a screen-sized
+ * bitmap and asks the engine to put the changed part on the panel at once
+ * ({@code renderWriting}), well before Obsidian has drawn it. FineNotes,
+ * which still gets the pen through Android and draws and saves the real
+ * stroke, then asks for the preview to be cleared ({@link #clear}).
+ *
+ * Fail-safe: it draws only while FineNotes has said where (regions) and
+ * keeps saying so (the state expires), only while Obsidian is the app in
+ * front, only upright, only the pen's tip (not its eraser end or with a
+ * side button held), and only strokes that start inside a region.
+ */
+final class PreviewInk implements ENoteWritingInputListener {
+    static final String TAG = "FNViwoods";
+    static final String OBSIDIAN = "md.obsidian";
+
+    private final Context context;
+    private ENoteSetting enote;
+    private Bitmap bitmap;
+    private Canvas canvas;
+    private final Paint pen = new Paint();
+    private final Paint eraser = new Paint();
+
+    // What FineNotes asked for (guarded by this).
+    private Rect[] regions = new Rect[0];
+    private final Path clip = new Path();
+    private long expiresAt = 0;
+    private boolean writing = false;
+
+    // What the device is doing (written by tick(), read on the engine's thread).
+    private volatile boolean obsidianInFront = false;
+    private volatile boolean upright = true;
+
+    // The stroke under way (guarded by this): its points, screen px.
+    private boolean inStroke = false;
+    private int[] points = new int[512];
+    private int count = 0;
+    /** All the preview on the panel since the last clear of everything. */
+    private final Rect shown = new Rect();
+
+    // For /v1/status.
+    volatile String error = null;
+    volatile int engineVersion = -1;
+    volatile int strokesDrawn = 0;
+    volatile int strokesRefused = 0;
+    volatile String lastRefusal = "";
+    volatile int[] lastStrokeStart = null;
+    volatile long lastStrokeAt = 0;
+
+    PreviewInk(Context context) {
+        this.context = context;
+        pen.setColor(Color.BLACK);
+        pen.setStrokeWidth(3f);
+        pen.setStyle(Paint.Style.STROKE);
+        pen.setStrokeCap(Paint.Cap.ROUND);
+        pen.setStrokeJoin(Paint.Join.ROUND);
+        // Crisp: an e-ink panel dithers the greys antialiasing makes.
+        pen.setAntiAlias(false);
+        eraser.setXfermode(new PorterDuffXfermode(PorterDuff.Mode.CLEAR));
+        eraser.setStyle(Paint.Style.FILL);
+    }
+
+    /** Start the engine. False, with {@link #error} set, where it cannot. */
+    synchronized boolean start() {
+        try {
+            enote = ENoteSetting.getInstance(context.getApplicationContext());
+            engineVersion = enote.getWritingVersion();
+            Display display = context.getSystemService(DisplayManager.class).getDisplay(Display.DEFAULT_DISPLAY);
+            android.graphics.Point size = new android.graphics.Point();
+            display.getRealSize(size);
+            int w = Math.min(size.x, size.y), h = Math.max(size.x, size.y);
+            bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+            bitmap.eraseColor(Color.TRANSPARENT);
+            canvas = new Canvas(bitmap);
+            int init = enote.initWriting();
+            enote.setWritingJavaBitmap(bitmap, 0, 0, 0);
+            enote.setWritingInputlistener(this);
+            Log.i(TAG, "engine " + engineVersion + " ready, initWriting=" + init + ", bitmap " + w + "x" + h);
+            error = null;
+            return true;
+        } catch (Throwable t) {
+            error = String.valueOf(t);
+            Log.e(TAG, "engine start failed", t);
+            return false;
+        }
+    }
+
+    synchronized void stop() {
+        if (enote == null) return;
+        try {
+            off();
+            enote.setWritingInputlistener(null);
+            enote.releaseWritingJavaBitmap();
+            enote.exitWriting();
+        } catch (Throwable t) {
+            Log.e(TAG, "engine stop", t);
+        }
+        enote = null;
+    }
+
+    boolean ready() {
+        return enote != null && error == null;
+    }
+
+    /**
+     * FineNotes' state: where preview ink may start and be drawn (screen
+     * px), in what colour and width, for how long without a word more.
+     * No regions: off.
+     */
+    synchronized void setState(Rect[] regions, int color, float width, long ttlMs) {
+        if (enote == null) return;
+        this.regions = regions;
+        clip.reset();
+        for (Rect r : regions) clip.addRect(r.left, r.top, r.right, r.bottom, Path.Direction.CW);
+        pen.setColor(color | 0xff000000);
+        pen.setStrokeWidth(Math.max(1f, Math.min(width, 40f)));
+        expiresAt = SystemClock.uptimeMillis() + Math.max(500, Math.min(ttlMs, 15000));
+        if (regions.length == 0) {
+            off();
+            return;
+        }
+        if (!writing) {
+            try {
+                enote.setWritingEnabled(true);
+                writing = true;
+            } catch (Throwable t) {
+                error = String.valueOf(t);
+                Log.e(TAG, "setWritingEnabled", t);
+            }
+        }
+    }
+
+    /** Stop drawing and take every bit of preview off the panel. */
+    synchronized void off() {
+        regions = new Rect[0];
+        clip.reset();
+        clearAll();
+        if (writing && enote != null) {
+            try {
+                enote.setWritingEnabled(false);
+            } catch (Throwable t) {
+                Log.e(TAG, "setWritingEnabled(false)", t);
+            }
+        }
+        writing = false;
+    }
+
+    /** Every few hundred ms: what is in front, which way up, and whether FineNotes is still there. */
+    void tick() {
+        ENoteSetting e = enote;
+        if (e != null) {
+            try {
+                String top = e.getTopActivityName();
+                obsidianInFront = top != null && top.contains(OBSIDIAN);
+            } catch (Throwable t) {
+                obsidianInFront = false;
+            }
+        }
+        try {
+            Display d = context.getSystemService(DisplayManager.class).getDisplay(Display.DEFAULT_DISPLAY);
+            upright = d.getRotation() == Surface.ROTATION_0;
+        } catch (Throwable t) {
+            upright = false;
+        }
+        synchronized (this) {
+            boolean expired = SystemClock.uptimeMillis() > expiresAt;
+            if (writing && (expired || !obsidianInFront || !upright)) off();
+        }
+    }
+
+    /** Take the preview off the panel within these rects (screen px); the stroke under way stays. */
+    synchronized void clear(Rect[] rects) {
+        if (canvas == null) return;
+        for (Rect r : rects) {
+            Rect c = new Rect(r);
+            if (!c.intersect(0, 0, bitmap.getWidth(), bitmap.getHeight())) continue;
+            canvas.drawRect(c, eraser);
+            if (inStroke) {
+                canvas.save();
+                canvas.clipRect(c);
+                drawPoints(0);
+                canvas.restore();
+            }
+            render(c);
+        }
+    }
+
+    /** Take all the preview off the panel. */
+    synchronized void clearAll() {
+        if (canvas == null || shown.isEmpty()) return;
+        Rect c = new Rect(shown);
+        shown.setEmpty();
+        canvas.drawRect(c, eraser);
+        if (inStroke) drawPoints(0);
+        render(c);
+    }
+
+    /** A pen sample from the engine, on its own thread. */
+    @Override
+    public void onInput(int x, int y, int pressure, float tilt, int toolType, int action, int actionButton, int buttonState) {
+        synchronized (this) {
+            boolean up = action == 1 || action == 3; // ACTION_UP, ACTION_CANCEL
+            boolean contact = (action == 0 || action == 2) && pressure > 0; // ACTION_DOWN, ACTION_MOVE
+            if (up) {
+                endStroke();
+                return;
+            }
+            if (!contact) return; // hovering
+            if (!inStroke) {
+                if (count < 0) return; // a refused stroke goes on: still none
+                String refusal = refusal(x, y, toolType, buttonState);
+                if (refusal != null) {
+                    if (!refusal.equals(lastRefusal)) Log.d(TAG, "no preview: " + refusal);
+                    lastRefusal = refusal;
+                    count = -1; // refused until the pen lifts
+                    return;
+                }
+                beginStroke(x, y);
+                return;
+            }
+            addPoint(x, y);
+        }
+    }
+
+    /** Why a stroke starting here gets no preview, or null. */
+    private String refusal(int x, int y, int toolType, int buttonState) {
+        if (canvas == null) return "engine not ready";
+        if (!writing || regions.length == 0) return "off";
+        if (SystemClock.uptimeMillis() > expiresAt) return "FineNotes went quiet";
+        if (!obsidianInFront) return "Obsidian not in front";
+        if (!upright) return "not upright";
+        if (toolType == 4 || buttonState != 0) return "eraser end or side button";
+        for (Rect r : regions) if (r.contains(x, y)) return null;
+        return "outside the page";
+    }
+
+    private void beginStroke(int x, int y) {
+        inStroke = true;
+        count = 0;
+        push(x, y);
+        lastStrokeStart = new int[] {x, y};
+        lastStrokeAt = SystemClock.uptimeMillis();
+        try {
+            enote.onWritingStart();
+        } catch (Throwable t) {
+            Log.e(TAG, "onWritingStart", t);
+        }
+        segment(x, y, x, y);
+    }
+
+    private void addPoint(int x, int y) {
+        int px = points[2 * (count - 1)], py = points[2 * (count - 1) + 1];
+        if (px == x && py == y) return;
+        push(x, y);
+        segment(px, py, x, y);
+    }
+
+    private void endStroke() {
+        if (inStroke) {
+            strokesDrawn++;
+            try {
+                enote.onWritingEnd();
+            } catch (Throwable t) {
+                Log.e(TAG, "onWritingEnd", t);
+            }
+        } else if (count < 0) {
+            strokesRefused++;
+        }
+        inStroke = false;
+        count = 0;
+    }
+
+    private void push(int x, int y) {
+        if (2 * count + 2 > points.length) points = java.util.Arrays.copyOf(points, points.length * 2);
+        points[2 * count] = x;
+        points[2 * count + 1] = y;
+        count++;
+    }
+
+    /** Draw one segment, within the regions, and put it on the panel. */
+    private void segment(int ax, int ay, int bx, int by) {
+        canvas.save();
+        canvas.clipPath(clip);
+        canvas.drawLine(ax, ay, bx, by, pen);
+        canvas.restore();
+        int pad = (int) Math.ceil(pen.getStrokeWidth() / 2f) + 2;
+        Rect dirty = new Rect(Math.min(ax, bx) - pad, Math.min(ay, by) - pad, Math.max(ax, bx) + pad, Math.max(ay, by) + pad);
+        if (!dirty.intersect(0, 0, bitmap.getWidth(), bitmap.getHeight())) return;
+        shown.union(dirty);
+        render(dirty);
+    }
+
+    /** Redraw the stroke under way from point `from`, within the regions (after a clear). */
+    private void drawPoints(int from) {
+        canvas.save();
+        canvas.clipPath(clip);
+        for (int i = Math.max(1, from); i < count; i++) {
+            canvas.drawLine(points[2 * i - 2], points[2 * i - 1], points[2 * i], points[2 * i + 1], pen);
+        }
+        if (count == 1) canvas.drawPoint(points[0], points[1], pen);
+        canvas.restore();
+    }
+
+    private void render(Rect r) {
+        try {
+            enote.renderWriting(r);
+        } catch (Throwable t) {
+            Log.e(TAG, "renderWriting", t);
+        }
+    }
+
+    synchronized String statusJson() {
+        StringBuilder s = new StringBuilder();
+        s.append("{\"ready\":").append(ready());
+        s.append(",\"engine\":").append(engineVersion);
+        s.append(",\"writing\":").append(writing);
+        s.append(",\"obsidianInFront\":").append(obsidianInFront);
+        s.append(",\"upright\":").append(upright);
+        s.append(",\"regions\":").append(regions.length);
+        s.append(",\"expiresInMs\":").append(Math.max(0, expiresAt - SystemClock.uptimeMillis()));
+        s.append(",\"strokesDrawn\":").append(strokesDrawn);
+        s.append(",\"strokesRefused\":").append(strokesRefused);
+        s.append(",\"lastRefusal\":").append(Json.quote(lastRefusal));
+        int[] start = lastStrokeStart;
+        if (start != null) {
+            s.append(",\"lastStroke\":{\"x\":").append(start[0]).append(",\"y\":").append(start[1]);
+            s.append(",\"agoMs\":").append(SystemClock.uptimeMillis() - lastStrokeAt).append('}');
+        }
+        if (error != null) s.append(",\"error\":").append(Json.quote(error));
+        return s.append('}').toString();
+    }
+}
