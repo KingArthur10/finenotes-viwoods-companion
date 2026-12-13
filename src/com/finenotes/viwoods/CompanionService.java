@@ -17,7 +17,14 @@ import android.util.Log;
  * front: a foreground service, so Android leaves it be.
  */
 public final class CompanionService extends Service {
-    static final String VERSION = "0.2.0";
+    /** The app's version, as its manifest gives it. */
+    static String version(Context context) {
+        try {
+            return context.getPackageManager().getPackageInfo(context.getPackageName(), 0).versionName;
+        } catch (Exception e) {
+            return "?";
+        }
+    }
     private static final String CHANNEL = "companion";
 
     /** The running service, for the status screen; null when stopped. */
@@ -52,7 +59,7 @@ public final class CompanionService extends Service {
         startForeground(1, n);
         // The engine starts on FineNotes' first request (PreviewInk.setState).
         ink = new PreviewInk(this);
-        server = new ControlServer(ink, VERSION);
+        server = new ControlServer(ink, version(this));
         server.start();
         running = this;
         handler.post(tick);

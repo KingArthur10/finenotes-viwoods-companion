@@ -73,7 +73,7 @@ public final class MainActivity extends Activity {
 
     private void refresh() {
         CompanionService s = CompanionService.running;
-        status.setText(s == null ? "Stopped." : "Running, version " + CompanionService.VERSION
+        status.setText(s == null ? "Stopped." : "Running, version " + CompanionService.version(this)
                 + ", 127.0.0.1:" + ControlServer.PORT + "\n" + s.ink.statusJson().replace(",\"", ",\n\""));
         handler.postDelayed(refresh, 1000);
     }

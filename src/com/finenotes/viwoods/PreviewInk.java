@@ -16,6 +16,8 @@ import android.os.enote.ENoteWritingInputListener;
 import android.util.Log;
 import android.view.Display;
 import android.view.Surface;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.locks.LockSupport;
 
 /**
  * Preview ink on Viwoods' fast-ink engine (android.os.enote, libpaintworker).
@@ -73,6 +75,17 @@ final class PreviewInk implements ENoteWritingInputListener {
      * quick, large stroke; several samples go out as one.
      */
     static final long RENDER_EVERY_NS = 5_000_000;
+    /**
+     * The most a clear puts on the panel in one go, px². A render costs
+     * about 0.15 µs a px² besides its 1.3 ms, so the clear of a big stroke
+     * all at once (half a million px²) kept the pen waiting 70 ms; in
+     * pieces this size it waits 5 ms at most.
+     */
+    static final int CLEAR_PIECE_PX = 32_768;
+    /** Pen samples waiting for the lock: a clear lets them in between its pieces. */
+    private final AtomicInteger inputWaiting = new AtomicInteger();
+    /** For looking whether a piece holds any preview. */
+    private int[] scan = new int[CLEAR_PIECE_PX];
 
     // For /v1/status.
     volatile String error = null;
@@ -237,20 +250,8 @@ final class PreviewInk implements ENoteWritingInputListener {
     }
 
     /** Take the preview off the panel within these rects (screen px); the stroke under way stays. */
-    synchronized void clear(Rect[] rects) {
-        if (canvas == null) return;
-        for (Rect r : rects) {
-            Rect c = new Rect(r);
-            if (!c.intersect(0, 0, bitmap.getWidth(), bitmap.getHeight())) continue;
-            canvas.drawRect(c, eraser);
-            if (inStroke) {
-                canvas.save();
-                canvas.clipRect(c);
-                drawPoints(0);
-                canvas.restore();
-            }
-            render(c);
-        }
+    void clear(Rect[] rects) {
+        for (Rect r : rects) clearInPieces(r);
     }
 
     /** Take all the preview off the panel. */
@@ -258,15 +259,60 @@ final class PreviewInk implements ENoteWritingInputListener {
         if (canvas == null || shown.isEmpty()) return;
         Rect c = new Rect(shown);
         shown.setEmpty();
-        canvas.drawRect(c, eraser);
-        if (inStroke) drawPoints(0);
-        render(c);
+        clearInPieces(c);
+    }
+
+    /**
+     * Clear `r` a band at a time, skipping bands with no preview in them,
+     * and let the pen in between bands: a stroke under way is never held
+     * up for more than a band. (Called with the lock held, from clearAll,
+     * the bands still go one by one but the pen waits: nothing is drawn
+     * then anyway.)
+     */
+    private void clearInPieces(Rect r) {
+        Rect c = new Rect(r);
+        synchronized (this) {
+            if (bitmap == null || !c.intersect(0, 0, bitmap.getWidth(), bitmap.getHeight())) return;
+        }
+        int rows = Math.max(1, CLEAR_PIECE_PX / c.width());
+        for (int top = c.top; top < c.bottom; top += rows) {
+            Rect piece = new Rect(c.left, top, c.right, Math.min(c.bottom, top + rows));
+            synchronized (this) {
+                if (canvas == null) return;
+                if (!hasInk(piece)) continue;
+                canvas.drawRect(piece, eraser);
+                if (inStroke) drawPoints(piece);
+                render(piece);
+            }
+            letPenIn();
+        }
+    }
+
+    /** Whether the bitmap has any preview within `r`. */
+    private boolean hasInk(Rect r) {
+        int n = r.width() * r.height();
+        if (scan.length < n) scan = new int[n];
+        bitmap.getPixels(scan, 0, r.width(), r.left, r.top, r.width(), r.height());
+        for (int i = 0; i < n; i++) if (scan[i] != 0) return true;
+        return false;
+    }
+
+    /** Wait, a little at most, while pen samples are queued for the lock. */
+    private void letPenIn() {
+        if (Thread.holdsLock(this)) return;
+        long until = System.nanoTime() + 3_000_000;
+        while (inputWaiting.get() > 0 && System.nanoTime() < until) LockSupport.parkNanos(100_000);
     }
 
     /** A pen sample from the engine, on its own thread. */
     @Override
     public void onInput(int x, int y, int pressure, float tilt, int toolType, int action, int actionButton, int buttonState) {
+        long asked = System.nanoTime();
+        inputWaiting.incrementAndGet();
         synchronized (this) {
+            inputWaiting.decrementAndGet();
+            long waited = System.nanoTime() - asked;
+            if (waited > 10_000_000) Log.d(TAG, "a pen sample waited " + waited / 1_000_000 + " ms");
             boolean up = action == 1 || action == 3; // ACTION_UP, ACTION_CANCEL
             boolean contact = (action == 0 || action == 2) && pressure > 0; // ACTION_DOWN, ACTION_MOVE
             if (up) {
@@ -371,12 +417,17 @@ final class PreviewInk implements ENoteWritingInputListener {
         lastRenderNs = t;
     }
 
-    /** Redraw the stroke under way from point `from`, within the regions (after a clear). */
-    private void drawPoints(int from) {
+    /** Redraw the stroke under way within `r` and the regions (after a clear there). */
+    private void drawPoints(Rect r) {
         canvas.save();
+        canvas.clipRect(r);
         canvas.clipPath(clip);
-        for (int i = Math.max(1, from); i < count; i++) {
-            canvas.drawLine(points[2 * i - 2], points[2 * i - 1], points[2 * i], points[2 * i + 1], pen);
+        int pad = (int) Math.ceil(pen.getStrokeWidth() / 2f) + 2;
+        for (int i = 1; i < count; i++) {
+            int ax = points[2 * i - 2], ay = points[2 * i - 1], bx = points[2 * i], by = points[2 * i + 1];
+            if (Math.max(ax, bx) + pad < r.left || Math.min(ax, bx) - pad > r.right
+                    || Math.max(ay, by) + pad < r.top || Math.min(ay, by) - pad > r.bottom) continue;
+            canvas.drawLine(ax, ay, bx, by, pen);
         }
         if (count == 1) canvas.drawPoint(points[0], points[1], pen);
         canvas.restore();
