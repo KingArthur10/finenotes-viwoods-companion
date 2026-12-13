@@ -19,7 +19,7 @@ Tested on a Viwoods AiPaper Mini (firmware of November 2026).
 ## Install
 
 1. Download `finenotes-viwoods-companion.apk` from this repository's
-   [releases](https://github.com/KingArthur10/Obsidian_Viwoods_companion/releases)
+   [releases](https://github.com/KingArthur10/finenotes-viwoods-companion/releases)
    and install it on the tablet (allow installing from this source when asked).
 2. Open **FineNotes Viwoods Companion** once. It starts itself with the
    tablet from then on, and shows a quiet "Fast ink ready for FineNotes"
